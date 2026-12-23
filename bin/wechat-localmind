@@ -2,8 +2,21 @@
 """Executable wrapper for `wechat-localmind` CLI."""
 
 import os
+import shutil
 import sys
 from pathlib import Path
+
+# 系统自带的 python3 可能低于 3.10，此时从常见安装目录和 PATH 里换一个可用版本重新执行
+if sys.version_info < (3, 10) and not os.environ.get("_WX_LOCALMIND_REEXEC"):
+    search_path = os.pathsep.join(
+        [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")]
+    )
+    for version in ("3.12", "3.14", "3.13", "3.11", "3.10"):
+        candidate = shutil.which(f"python{version}", path=search_path)
+        if candidate:
+            os.environ["_WX_LOCALMIND_REEXEC"] = "1"
+            os.execv(candidate, [candidate, str(Path(__file__).resolve()), *sys.argv[1:]])
+    sys.exit("wechat-localmind requires Python 3.10 or newer.")
 
 repo_root = Path(__file__).resolve().parent.parent
 src_dir = repo_root / "src"

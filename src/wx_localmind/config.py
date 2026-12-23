@@ -19,6 +19,7 @@ from .constants import (
     DEFAULT_WX_DATA_DIR,
     OFFICIAL_SYSTEM_IDS,
     VALID_CHAT_SCOPES,
+    VALID_FILTER_MODES,
 )
 from .errors import PolicyDeniedError, UsageError
 
@@ -35,6 +36,18 @@ def classify_wx_chat_id(chat_id: str | None) -> str:
     if s.startswith("gh_") or s in OFFICIAL_SYSTEM_IDS:
         return "official"
     return "direct"
+
+
+def _parse_chat_list(raw: dict[str, Any], key: str, path: Path) -> list[str]:
+    """读取黑白名单。格式不对的条目永远匹配不上，黑名单会因此失效，所以直接报错。"""
+    value = raw.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise UsageError(f"Invalid {key} in {path}. Expected a JSON array of chat ID strings.")
+    chats = [item.strip() for item in value]
+    for chat_id in chats:
+        if not AppConfig.is_valid_chat_id(chat_id):
+            raise UsageError(f"Invalid chat ID '{chat_id}' in {key} of {path}.")
+    return chats
 
 
 @dataclass
@@ -70,8 +83,26 @@ class AppConfig:
     snapshot_dir: str = str(DEFAULT_SNAPSHOT_DIR)
 
     @classmethod
-    def load(cls, config_path: Path | None = None) -> AppConfig:
+    def load(cls, config_path: Path | None = None, allow_missing: bool = False) -> AppConfig:
+        """读取配置。显式传入的路径不存在时报错，否则会静默放开成默认的全量范围。
+
+        `allow_missing=True` 只给会随后写回配置的命令使用，用来新建文件。
+        """
         path = config_path or DEFAULT_CONFIG_PATH
+        # 只读一次，按读取结果判断。先查 exists() 再读，文件中途消失或目录无权访问时会被当成没有配置
+        config_text: str | None = None
+        try:
+            config_text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if config_path is not None and not allow_missing:
+                raise UsageError(
+                    f"Config file not found: {path}. Restore it, check the --config path, "
+                    f"or create it with `wechat-localmind config set-scope <scope> --config <path>`.",
+                    error_code="CONFIG_NOT_FOUND",
+                ) from None
+        except (OSError, UnicodeDecodeError) as exc:
+            raise UsageError(f"Failed to read config file at {path}: {exc}") from exc
+
         env_data_dir = (
             os.environ.get("WECHAT_LOCALMIND_DATA_DIR")
             or os.environ.get("WX_LOCALMIND_DATA_DIR")
@@ -97,11 +128,11 @@ class AppConfig:
             or os.environ.get("WX_LOCALMIND_CHAT_SCOPE")
         )
 
-        if not path.exists():
+        if config_text is None:
             cfg = cls()
         else:
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = json.loads(config_text)
             except Exception as exc:
                 raise UsageError(f"Failed to parse config file at {path}: {exc}") from exc
 
@@ -114,11 +145,16 @@ class AppConfig:
                 raise UsageError(
                     f"Invalid chat_scope '{raw_scope}' in {path}. Expected one of {VALID_CHAT_SCOPES}."
                 )
+            filter_mode = str(raw.get("filter_mode", "blacklist")).strip().lower()
+            if filter_mode not in VALID_FILTER_MODES:
+                raise UsageError(
+                    f"Invalid filter_mode '{filter_mode}' in {path}. Expected one of {VALID_FILTER_MODES}."
+                )
             cfg = cls(
                 chat_scope=raw_scope,
-                filter_mode=raw.get("filter_mode", "blacklist"),
-                blacklist_chats=list(raw.get("blacklist_chats", [])),
-                whitelist_chats=list(raw.get("whitelist_chats", [])),
+                filter_mode=filter_mode,
+                blacklist_chats=_parse_chat_list(raw, "blacklist_chats", path),
+                whitelist_chats=_parse_chat_list(raw, "whitelist_chats", path),
                 identity=IdentityConfig(
                     name=identity_raw.get("name", "我") or "我",
                     wxid=str(identity_raw.get("wxid", "")).strip(),

@@ -15,6 +15,7 @@ EXIT_INTERNAL_DB_ERROR = 5
 # Session scopes & normalized chat types
 VALID_CHAT_SCOPES = ("all", "groups", "direct", "official")
 VALID_CHAT_TYPES = ("all", "group", "direct", "official")
+VALID_FILTER_MODES = ("blacklist", "whitelist")
 
 BUILTIN_WECHAT_NAMES = {
     "filehelper": "文件传输助手",
@@ -179,6 +180,10 @@ DEFAULT_LONG_AUDIO_THRESHOLD_SEC = 10
 DEFAULT_REPLY_SNIPPET_MAX_LEN = 150
 DEFAULT_FETCH_LIMIT = 500
 MAX_FETCH_LIMIT = 3000
+# MCP 工具单次输出的字符上限（CLI 不受限）
+DEFAULT_MCP_MAX_CHARS = 20000
+MIN_MCP_MAX_CHARS = 4000
+MAX_MCP_MAX_CHARS = 200000
 SYNC_LAG_WARNING_SEC = 4 * 3600  # 4 hours
 
 # Preset short acknowledgment phrases for reversible noise folding

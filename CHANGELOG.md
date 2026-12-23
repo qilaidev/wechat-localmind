@@ -5,6 +5,20 @@ All notable changes to `wechat-localmind` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Missing `--config` path no longer falls back to full access**: An explicit `--config` path that does not exist now fails with `CONFIG_NOT_FOUND` (exit code `1`). Previously the default scope was used silently, ignoring the intended scope and block/allow lists. Commands that write a config can still create the file.
+- **Deleting the default config no longer widens a running MCP server**: Once the server has seen a config at the default location, removing it makes calls fail with `CONFIG_NOT_FOUND` instead of exposing all chats. An unreadable config, or one that disappears while being loaded, is also reported as an error.
+- **Invalid access settings are rejected**: A misspelled `filter_mode` was treated as `blacklist`, and a malformed `blacklist_chats` entry never matched, so chats meant to be hidden stayed visible. Both now fail with an error. Letter case and surrounding spaces are tolerated.
+- **Incremental reads no longer skip messages**: When a whole batch was removed by cleaning rules, `chat_latest_msg_id` jumped past messages that had not been returned. Scanning now continues, and the cursor only moves over scanned messages.
+- **Multi-keyword search**: Space-separated terms must all match, in any order. Use double quotes for an exact phrase. Previously the whole query was matched as one phrase.
+- **Launcher on older system Python**: `bin/wechat-localmind` looks for Python 3.10+ in common install locations and `PATH`.
+
+### Added
+- **MCP output budget**: `max_chars` (default 20000) on the list, fetch and search tools, with `meta.truncated` and an `OUTPUT_TRUNCATED` warning. CLI output is not limited.
+- **Gap-free continuation**: `meta.next_after_msg_id` and `meta.next_before_msg_id`, plus the `before_msg_id` argument and `--before-id` flag for paging back through a time window.
+
 ## [2.0.0] - 2026-11-18
 
 ### Added

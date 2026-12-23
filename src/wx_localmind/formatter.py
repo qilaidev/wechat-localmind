@@ -185,6 +185,10 @@ def format_fetch_markdown(
         f"- 全局最新游标 (`global_latest_msg_id`): {meta.get('global_latest_msg_id', 0)} | 提取模式: `{meta.get('query_mode')}`",
         f"- 本人身份锚点: `{meta.get('my_identity', '我')}`",
     ]
+    if meta.get("next_after_msg_id") is not None:
+        lines.append(f"- 下次增量读取的起点 (`next_after_msg_id`): {meta['next_after_msg_id']}")
+    if meta.get("next_before_msg_id") is not None:
+        lines.append(f"- 继续读取更早消息的起点 (`next_before_msg_id`): {meta['next_before_msg_id']}")
     for w in meta.get("warnings", []):
         lines.append(f"- [⚠️ 预警 {w.get('code')}]: {w.get('message')}")
 

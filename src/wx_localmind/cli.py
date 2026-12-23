@@ -18,6 +18,7 @@ from .constants import (
     EXIT_USAGE_ERROR,
     VALID_CHAT_SCOPES,
     VALID_CHAT_TYPES,
+    VALID_FILTER_MODES,
 )
 from .crypto import (
     decrypt_sqlcipher_database,
@@ -182,7 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_cfg_scope, default_format="json")
 
     p_cfg_mode = cfg_sub.add_parser("set-mode", help="Switch chat filtering mode (blacklist | whitelist).")
-    p_cfg_mode.add_argument("mode", choices=["blacklist", "whitelist"], help="Target filter mode.")
+    p_cfg_mode.add_argument("mode", choices=list(VALID_FILTER_MODES), help="Target filter mode.")
     _add_common_options(p_cfg_mode, default_format="json")
 
     for act, help_txt in (
@@ -247,6 +248,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(VALID_CHAT_TYPES),
         default="all",
         help="Optional session type filter (all, direct, group, official).",
+    )
+    p_fetch.add_argument(
+        "--before-id",
+        type=int,
+        default=None,
+        help="Fetch only messages with msg_id < BEFORE_ID; use meta.next_before_msg_id to page back.",
     )
     p_fetch.add_argument(
         "--after-id",
@@ -456,7 +463,8 @@ def _handle_doctor(args: argparse.Namespace) -> str:
 
 
 def _handle_key(args: argparse.Namespace) -> str:
-    cfg = AppConfig.load(args.config)
+    will_save = bool(args.set_key or args.import_file or args.dat_key or args.scan_dump)
+    cfg = AppConfig.load(args.config, allow_missing=will_save)
     updated = False
 
     if args.set_key:
@@ -566,7 +574,7 @@ def _handle_decrypt(args: argparse.Namespace) -> str:
 def _handle_config(args: argparse.Namespace) -> str:
     action = args.config_action or "show"
     cfg_path = getattr(args, "config", None)
-    cfg = AppConfig.load(cfg_path)
+    cfg = AppConfig.load(cfg_path, allow_missing=action != "show")
 
     if action == "show":
         return format_json_output(cfg.to_dict())
@@ -764,6 +772,7 @@ def main(argv: list[str] | None = None) -> int:
                 res = engine.fetch_messages(
                     chat_ids=chat_ids,
                     after_msg_id=args.after_id,
+                    before_msg_id=args.before_id,
                     since_str=args.since,
                     until_str=args.until,
                     context_buffer_count=args.context_buffer,

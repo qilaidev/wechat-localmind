@@ -62,6 +62,38 @@ def parse_since_to_epoch(since_str: str | None, now_epoch: float | None = None) 
         ) from exc
 
 
+SEARCH_TERM_RE = re.compile(r'"([^"]+)"|(\S+)')
+
+
+def split_search_terms(query: str) -> list[str]:
+    """把检索词拆成必须同时命中的关键词；双引号内的内容按整句匹配。"""
+    terms: list[str] = []
+    for m in SEARCH_TERM_RE.finditer(query):
+        term = (m.group(1) or m.group(2) or "").strip().lower()
+        if term and term not in terms:
+            terms.append(term)
+    return terms
+
+
+def compute_next_cursors(
+    pending_bounds: list[int],
+    incremental: bool,
+    bounded_above: bool,
+    global_latest_msg_id: int,
+) -> tuple[int | None, int | None]:
+    """返回 (next_after_msg_id, next_before_msg_id)，保证对同一组会话续读时不漏消息。
+
+    `pending_bounds` 是被 limit 截断的会话各自扫描到的位置。多个会话进度不同时取最保守的一个，
+    其余会话可能重复返回少量消息。请求带有上界（until / before）时，上界之后是否还有消息未知，
+    因此不给出向后的游标。
+    """
+    if incremental and pending_bounds:
+        return min(pending_bounds), None
+    next_after = None if bounded_above else global_latest_msg_id
+    next_before = max(pending_bounds) if pending_bounds else None
+    return next_after, next_before
+
+
 def normalize_chat_type_filter(chat_type: str | None) -> str:
     if not chat_type:
         return "all"
@@ -689,6 +721,7 @@ class QueryEngine:
         context_buffer_count: int | None = None,
         limit_per_chat: int = DEFAULT_FETCH_LIMIT,
         chat_type: str = "all",
+        before_msg_id: int | None = None,
     ) -> dict[str, Any]:
         """Fetch cleaned WeChat messages across any allowed sessions by cursor (--after-id) or time window (--since)."""
         limit = max(1, min(int(limit_per_chat), MAX_FETCH_LIMIT))
@@ -741,7 +774,12 @@ class QueryEngine:
         cur = conn.cursor()
         excl_placeholders = ",".join("?" for _ in EXCLUDED_MSG_TYPES)
 
+        if before_msg_id is not None and before_msg_id < 0:
+            raise UsageError("--before-id must be a non-negative integer.")
+        bounded_above = until_epoch is not None or before_msg_id is not None
+
         chats_result: list[dict[str, Any]] = []
+        pending_bounds: list[int] = []
 
         for sess in target_sessions:
             chat_id = sess["chat_id"]
@@ -762,6 +800,9 @@ class QueryEngine:
             if effective_after_id is not None:
                 where_clauses.append("msg_id > ?")
                 params.append(effective_after_id)
+            if before_msg_id is not None:
+                where_clauses.append("msg_id < ?")
+                params.append(int(before_msg_id))
             if since_epoch is not None:
                 where_clauses.append(f"{ctime_col} >= ?")
                 params.append(int(since_epoch))
@@ -770,30 +811,41 @@ class QueryEngine:
                 params.append(int(until_epoch))
 
             order_dir = "ASC" if effective_after_id is not None else "DESC"
-            sql = f"""
+            bound_clause = "msg_id > ?" if order_dir == "ASC" else "msg_id < ?"
+            sql_first, sql_next = (
+                f"""
                 SELECT
                     msg_id, server_id, chat_id, sender_wxid, is_from_me,
                     local_type, create_time, raw_content, compress_content, packed_info_data
                 FROM wx_messages
-                WHERE {" AND ".join(where_clauses)}
+                WHERE {" AND ".join(clauses)}
                 ORDER BY msg_id {order_dir}
                 LIMIT ?
-            """
-            params.append(limit + 1)
-            cur.execute(sql, params)
-            raw_rows = cur.fetchall()
-
-            has_more = len(raw_rows) > limit
-            if has_more:
-                raw_rows = raw_rows[:limit]
-            if order_dir == "DESC":
-                raw_rows.reverse()
-
+                """
+                for clauses in (where_clauses, [*where_clauses, bound_clause])
+            )
             new_messages: list[dict[str, Any]] = []
-            for r in raw_rows:
-                item = self._transform_message_row(r, is_context_buffer=False)
-                if item is not None:
-                    new_messages.append(item)
+            has_more = False
+            scan_bound: int | None = None
+            # 整批都被清洗规则过滤时继续往后扫，否则会返回空结果，后面的正常消息就漏掉了
+            while True:
+                bound_params = [*params, *([] if scan_bound is None else [scan_bound]), limit + 1]
+                cur.execute(sql_first if scan_bound is None else sql_next, bound_params)
+                raw_rows = cur.fetchall()
+                has_more = len(raw_rows) > limit
+                raw_rows = raw_rows[:limit]
+                if raw_rows:
+                    scan_bound = int(raw_rows[-1]["msg_id"])
+                if order_dir == "DESC":
+                    raw_rows.reverse()
+                for r in raw_rows:
+                    item = self._transform_message_row(r, is_context_buffer=False)
+                    if item is not None:
+                        new_messages.append(item)
+                if new_messages or not has_more:
+                    break
+            if has_more and scan_bound is not None:
+                pending_bounds.append(scan_bound)
 
             if not new_messages and is_wildcard:
                 continue
@@ -832,7 +884,13 @@ class QueryEngine:
 
             all_chat_msgs = buffer_messages + new_messages
             chat_min_id = min(m["msg_id"] for m in new_messages) if new_messages else None
-            chat_max_id = max(m["msg_id"] for m in new_messages) if new_messages else chat_overall_latest
+            if effective_after_id is not None and (has_more or bounded_above):
+                # 只推进到实际扫描过的位置，未扫描的消息留给下一次
+                chat_max_id = scan_bound if scan_bound is not None else effective_after_id
+            elif new_messages:
+                chat_max_id = max(m["msg_id"] for m in new_messages)
+            else:
+                chat_max_id = chat_overall_latest
 
             chats_result.append(
                 {
@@ -849,6 +907,12 @@ class QueryEngine:
                 }
             )
 
+        next_after, next_before = compute_next_cursors(
+            pending_bounds,
+            effective_after_id is not None,
+            bounded_above,
+            self.snapshot.global_latest_msg_id,
+        )
         return {
             "meta": {
                 "extracted_at": epoch_to_local_iso(now_epoch),
@@ -857,6 +921,8 @@ class QueryEngine:
                 "query_mode": query_mode,
                 "request_after_msg_id": after_msg_id,
                 "global_latest_msg_id": self.snapshot.global_latest_msg_id,
+                "next_after_msg_id": next_after,
+                "next_before_msg_id": next_before,
                 "account_wxid": self.snapshot.wxid,
                 "chat_scope": self.config.chat_scope,
                 "my_identity": self.config.my_display_label,
@@ -877,6 +943,9 @@ class QueryEngine:
         """Search messages across allowed WeChat sessions (including zstd-compressed XML/text) with +/- N context."""
         q_clean = (query or "").strip()
         if not q_clean:
+            raise UsageError("Search --query cannot be empty.")
+        terms = split_search_terms(q_clean)
+        if not terms:
             raise UsageError("Search --query cannot be empty.")
 
         target_chats = chat_ids if chat_ids else ["ALL_ALLOWED"]
@@ -915,7 +984,9 @@ class QueryEngine:
         conn = self._get_conn()
         cur = conn.cursor()
 
-        q_lower = q_clean.lower()
+        # trigram 索引至少要 3 个字符，更短的词改用 instr 过滤
+        fts_terms = [t for t in terms if len(t) >= 3]
+        instr_terms = [t for t in terms if len(t) < 3]
         max_hits = max(1, min(int(limit), 500))
         ctx_n = max(0, int(context_window))
 
@@ -924,42 +995,44 @@ class QueryEngine:
         has_search_text = "search_text" in msg_cols
 
         has_fts = False
-        if has_search_text and len(q_lower) >= 3:
+        if has_search_text and fts_terms:
             cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wx_messages_fts'")
             has_fts = cur.fetchone() is not None
 
         candidate_rows: list[sqlite3.Row] | None = None
         if has_fts:
-            escaped_phrase = q_lower.replace('"', '""')
+            match_expr = " AND ".join('"' + t.replace('"', '""') + '"' for t in fts_terms)
+            short_filter = "".join(" AND instr(search_text, ?) > 0" for _ in instr_terms)
             fts_sql = f"""
                 SELECT
                     msg_id, server_id, chat_id, sender_wxid, is_from_me,
                     local_type, create_time, raw_content, compress_content, packed_info_data
                 FROM wx_messages
                 WHERE msg_id IN (SELECT rowid FROM wx_messages_fts WHERE wx_messages_fts MATCH ?)
-                  AND {" AND ".join(where_clauses)}
+                  AND {" AND ".join(where_clauses)}{short_filter}
                 ORDER BY msg_id DESC
                 LIMIT ?
             """
             try:
-                cur.execute(fts_sql, [f'"{escaped_phrase}"', *params, max_hits * 4])
+                cur.execute(fts_sql, [match_expr, *params, *instr_terms, max_hits * 4])
                 candidate_rows = cur.fetchall()
             except sqlite3.OperationalError:
                 candidate_rows = None
 
         if candidate_rows is None and has_search_text:
+            term_filter = " AND ".join("instr(search_text, ?) > 0" for _ in terms)
             instr_sql = f"""
                 SELECT
                     msg_id, server_id, chat_id, sender_wxid, is_from_me,
                     local_type, create_time, raw_content, compress_content, packed_info_data
                 FROM wx_messages
                 WHERE search_text IS NOT NULL
-                  AND instr(search_text, ?) > 0
+                  AND {term_filter}
                   AND {" AND ".join(where_clauses)}
                 ORDER BY msg_id DESC
                 LIMIT ?
             """
-            cur.execute(instr_sql, [q_lower, *params, max_hits * 4])
+            cur.execute(instr_sql, [*terms, *params, max_hits * 4])
             candidate_rows = cur.fetchall()
 
         if candidate_rows is None:
@@ -982,7 +1055,7 @@ class QueryEngine:
                 continue
             text_val = (msg_obj.get("text") or "").lower()
             media_title = ((msg_obj.get("media") or {}).get("title") or "").lower()
-            if q_lower not in text_val and q_lower not in media_title:
+            if not all(t in text_val or t in media_title for t in terms):
                 continue
 
             chat_id = row["chat_id"]

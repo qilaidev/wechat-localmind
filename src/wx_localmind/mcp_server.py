@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from . import __version__
+from . import config as config_module
+from .budget import fit_fetch_output, fit_list_output
 from .config import AppConfig
-from .constants import DEFAULT_FETCH_LIMIT, VALID_CHAT_TYPES
+from .constants import (
+    DEFAULT_FETCH_LIMIT,
+    DEFAULT_MCP_MAX_CHARS,
+    MAX_MCP_MAX_CHARS,
+    MIN_MCP_MAX_CHARS,
+    VALID_CHAT_TYPES,
+)
 from .db import QueryEngine
 from .errors import UsageError, WXLocalMindError
 from .formatter import (
@@ -27,6 +36,16 @@ READONLY_TOOL_ANNOTATIONS: dict[str, Any] = {
     "destructiveHint": False,
     "idempotentHint": True,
     "openWorldHint": False,
+}
+
+MAX_CHARS_SCHEMA: dict[str, Any] = {
+    "type": "integer",
+    "description": (
+        f"Max characters returned by this call (default {DEFAULT_MCP_MAX_CHARS}, "
+        f"range {MIN_MCP_MAX_CHARS}-{MAX_MCP_MAX_CHARS}). When the result is cut, meta.truncated is true and an "
+        "OUTPUT_TRUNCATED warning explains how to continue."
+    ),
+    "default": DEFAULT_MCP_MAX_CHARS,
 }
 
 MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -61,6 +80,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": ["json", "markdown"],
                     "default": "json",
                 },
+                "max_chars": dict(MAX_CHARS_SCHEMA),
                 "fresh": {
                     "type": "boolean",
                     "description": "Force immediate SQLCipher decryption and SQLite snapshot refresh.",
@@ -93,6 +113,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": ["json", "markdown"],
                     "default": "json",
                 },
+                "max_chars": dict(MAX_CHARS_SCHEMA),
                 "fresh": {
                     "type": "boolean",
                     "description": "Force immediate SQLCipher decryption and SQLite snapshot refresh.",
@@ -129,7 +150,15 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 },
                 "after_msg_id": {
                     "type": "integer",
-                    "description": "Global monotonic message cursor. Fetches only messages with msg_id > after_msg_id.",
+                    "description": "Global monotonic message cursor. Fetches only messages with msg_id > after_msg_id. "
+                    "To continue without gaps, pass meta.next_after_msg_id from the previous response.",
+                },
+                "before_msg_id": {
+                    "type": "integer",
+                    "description": (
+                        "Fetches only messages with msg_id < before_msg_id. To page back through a truncated time "
+                        "window, repeat the call with meta.next_before_msg_id."
+                    ),
                 },
                 "since": {
                     "type": "string",
@@ -160,6 +189,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": ["markdown", "json"],
                     "default": "markdown",
                 },
+                "max_chars": dict(MAX_CHARS_SCHEMA),
                 "fresh": {
                     "type": "boolean",
                     "description": "Force immediate SQLCipher decryption and SQLite snapshot refresh.",
@@ -181,7 +211,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Keyword to search in message text and attachment titles.",
+                    "description": "Space-separated keywords, all of which must match; wrap an exact phrase in double quotes. Searches message text and attachment titles.",
                 },
                 "chat_ids": {
                     "type": "array",
@@ -212,6 +242,7 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "enum": ["markdown", "json"],
                     "default": "markdown",
                 },
+                "max_chars": dict(MAX_CHARS_SCHEMA),
                 "fresh": {
                     "type": "boolean",
                     "description": "Force immediate SQLCipher decryption and SQLite snapshot refresh.",
@@ -247,6 +278,9 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
 ]
 
+LIST_HINT = "用 keyword 或 chat_type 缩小范围，或调大 max_chars"
+SEARCH_HINT = "用 since、chat_ids 或更具体的关键词缩小范围，或调小 context、调大 max_chars"
+
 VALID_MCP_TOOL_NAMES = frozenset(t["name"] for t in MCP_TOOLS_SCHEMA)
 
 
@@ -263,6 +297,9 @@ def _execute_mcp_tool(
     cfg = AppConfig.load(config_path)
     snap_mgr = SnapshotManager(cfg)
     fresh = bool(arguments.get("fresh", False))
+    max_chars = max(
+        MIN_MCP_MAX_CHARS, min(int(arguments.get("max_chars") or DEFAULT_MCP_MAX_CHARS), MAX_MCP_MAX_CHARS)
+    )
     snap = snap_mgr.ensure_snapshot(force_fresh=fresh)
 
     if name == "wechat_list_chats":
@@ -273,9 +310,8 @@ def _execute_mcp_tool(
                 chat_type=str(arguments.get("chat_type", "all")),
             )
         fmt = arguments.get("format", "json")
-        if fmt in ("md", "markdown"):
-            return format_chats_markdown(res), False
-        return format_json_output(res), False
+        render = format_chats_markdown if fmt in ("md", "markdown") else format_json_output
+        return fit_list_output(res, ("chats",), render, max_chars, LIST_HINT), False
 
     if name == "wechat_list_groups":
         with QueryEngine(cfg, snap) as engine:
@@ -284,9 +320,8 @@ def _execute_mcp_tool(
                 include_blocked=bool(arguments.get("include_blocked", False)),
             )
         fmt = arguments.get("format", "json")
-        if fmt in ("md", "markdown"):
-            return format_groups_markdown(res), False
-        return format_json_output(res), False
+        render = format_groups_markdown if fmt in ("md", "markdown") else format_json_output
+        return fit_list_output(res, ("chats", "groups"), render, max_chars, LIST_HINT), False
 
     if name == "wechat_fetch_messages":
         chat_ids = arguments.get("chat_ids") or ["ALL_ALLOWED"]
@@ -296,6 +331,7 @@ def _execute_mcp_tool(
             res = engine.fetch_messages(
                 chat_ids=chat_ids,
                 after_msg_id=arguments.get("after_msg_id"),
+                before_msg_id=arguments.get("before_msg_id"),
                 since_str=arguments.get("since"),
                 until_str=arguments.get("until"),
                 context_buffer_count=arguments.get("context_buffer"),
@@ -304,13 +340,17 @@ def _execute_mcp_tool(
             )
         fmt = arguments.get("format", "markdown")
         if fmt == "json":
-            return format_json_output(res), False
+            return fit_fetch_output(res, format_json_output, max_chars), False
         fold = bool(arguments.get("fold_noise", cfg.cleaning.fold_noise_markdown))
-        return format_fetch_markdown(
-            res,
-            fold_noise=fold,
-            long_audio_threshold_sec=cfg.cleaning.long_audio_threshold_sec,
-        ), False
+
+        def render_fetch(data: dict[str, Any]) -> str:
+            return format_fetch_markdown(
+                data,
+                fold_noise=fold,
+                long_audio_threshold_sec=cfg.cleaning.long_audio_threshold_sec,
+            )
+
+        return fit_fetch_output(res, render_fetch, max_chars), False
 
     if name == "wechat_search_messages":
         chat_ids = arguments.get("chat_ids")
@@ -327,11 +367,15 @@ def _execute_mcp_tool(
             )
         fmt = arguments.get("format", "markdown")
         if fmt == "json":
-            return format_json_output(res), False
-        return format_search_markdown(
-            res,
-            long_audio_threshold_sec=cfg.cleaning.long_audio_threshold_sec,
-        ), False
+            return fit_list_output(res, ("matches",), format_json_output, max_chars, SEARCH_HINT), False
+
+        def render_search(data: dict[str, Any]) -> str:
+            return format_search_markdown(
+                data,
+                long_audio_threshold_sec=cfg.cleaning.long_audio_threshold_sec,
+            )
+
+        return fit_list_output(res, ("matches",), render_search, max_chars, SEARCH_HINT), False
 
     if name == "wechat_export_media":
         raw_ids = arguments.get("msg_ids") or []
@@ -429,12 +473,23 @@ def _dispatch_single_rpc(req: Any, config_path: Path | None) -> dict[str, Any] |
     }
 
 
+def _pin_config_path(config_path: Path | None) -> Path | None:
+    """默认位置的配置出现过，就固定用它：之后被删除或改名时报错，不会放宽成默认的全量范围。"""
+    if config_path is None and os.path.exists(config_module.DEFAULT_CONFIG_PATH):
+        return config_module.DEFAULT_CONFIG_PATH
+    return config_path
+
+
 def run_mcp_stdio_server(config_path: Path | None = None) -> int:
     """Run JSON-RPC 2.0 MCP Server over stdin/stdout."""
+    # 启动时就校验配置，路径写错应立即失败，而不是等到首次调用工具
+    config_path = _pin_config_path(config_path)
+    AppConfig.load(config_path)
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
             continue
+        config_path = _pin_config_path(config_path)
         try:
             parsed = json.loads(line)
         except json.JSONDecodeError:

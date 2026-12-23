@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -1270,6 +1271,283 @@ class TestWXLocalMindSuite(unittest.TestCase):
         code_grp_den, _, err_grp_den = self._run_cli(["fetch", "--chats", "10001@chatroom", "--format", "json"])
         self.assertEqual(code_grp_den, EXIT_POLICY_DENIED)
         self.assertEqual(json.loads(err_grp_den)["error_code"], "CHAT_SCOPE_DENIED")
+
+    def _run_with_config(self, config_path: Path, args: list[str]) -> tuple[int, str, str]:
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        env = {
+            "WECHAT_LOCALMIND_DATA_DIR": str(self.wx_root),
+            "WECHAT_LOCALMIND_SNAPSHOT_DIR": str(self.snapshot_dir),
+        }
+        with patch("sys.stdin", io.StringIO("")), patch("sys.stdout", out_buf), patch(
+            "sys.stderr", err_buf
+        ), patch.dict(os.environ, env):
+            code = main([*args, "--config", str(config_path)])
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def _rebuild_messages(self, chats: dict[str, list[tuple[int, str]]]) -> None:
+        """用 {会话: [(local_type, 正文)]} 重建加密的 message_0.db；create_time 按写入顺序递增。"""
+        plain = self.tmp_dir / "plain_rebuild.db"
+        plain.unlink(missing_ok=True)
+        conn = sqlite3.connect(str(plain))
+        conn.executescript("PRAGMA page_size = 4096; CREATE TABLE Name2Id (user_name TEXT);")
+        conn.execute("INSERT INTO Name2Id VALUES ('wxid_alice')")
+        svr = 0
+        for chat_id, rows in chats.items():
+            tbl = f"Msg_{_md5(chat_id)}"
+            conn.execute(
+                f"CREATE TABLE {tbl} (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, "
+                "create_time INTEGER, real_sender_id INTEGER, is_send INTEGER, message_content TEXT, "
+                "compress_content BLOB, packed_info_data BLOB)"
+            )
+            for idx, (ltype, text) in enumerate(rows, 1):
+                svr += 1
+                conn.execute(
+                    f"INSERT INTO {tbl} VALUES (?, ?, ?, ?, 1, 0, ?, NULL, NULL)",
+                    (idx, 100000 + svr, ltype, self.now_ts - 3000 + idx, text),
+                )
+        conn.commit()
+        conn.close()
+        encrypt_sqlite_to_sqlcipher(plain, self.msg_dir / "message_0.db", self.key_msg0, cipher_version=4)
+
+    def _mcp(self, name: str, arguments: dict) -> tuple[str, bool]:
+        from wx_localmind.mcp_server import _execute_mcp_tool
+
+        return _execute_mcp_tool(name, arguments, self.config_path)
+
+    def test_18_explicit_missing_config_is_rejected(self) -> None:
+        """--config 写错路径时必须报错，不能静默改用默认的全量范围。"""
+        missing = self.tmp_dir / "typo" / "config.json"
+        for args in (["chats"], ["fetch", "--chats", "ALL_ALLOWED"], ["config", "show"], ["mcp-serve"]):
+            code, out, err = self._run_with_config(missing, args)
+            self.assertEqual(code, EXIT_USAGE_ERROR, args)
+            self.assertEqual(out, "")
+            self.assertEqual(json.loads(err)["error_code"], "CONFIG_NOT_FOUND")
+        self.assertFalse(missing.exists())
+
+        # 写入类命令仍可用来新建配置
+        code, _, err = self._run_with_config(missing, ["config", "set-scope", "groups"])
+        self.assertEqual(code, EXIT_SUCCESS, err)
+        self.assertEqual(json.loads(missing.read_text(encoding="utf-8"))["chat_scope"], "groups")
+
+    def test_19_incremental_cursor_never_skips_messages(self) -> None:
+        pat = '<sysmsg type="pat"><pat><template>a 拍了拍 b</template></pat></sysmsg>'
+        self._rebuild_messages(
+            {
+                "10001@chatroom": [(10002, pat)] * 3 + [(1, f"重要消息{i}") for i in range(4)],
+                "wxid_alice": [(1, "私聊新消息")],
+            }
+        )
+        for target, expected in (
+            ("10001@chatroom", {f"重要消息{i}" for i in range(4)}),
+            ("ALL_ALLOWED", {f"重要消息{i}" for i in range(4)} | {"私聊新消息"}),
+        ):
+            seen: set[str] = set()
+            cursor = 0
+            for _ in range(10):
+                code, out, err = self._run_cli(
+                    ["fetch", "--chats", target, "--after-id", str(cursor), "--limit", "3",
+                     "--context-buffer", "0", "--format", "json", "--fresh"]
+                )
+                self.assertEqual(code, EXIT_SUCCESS, err)
+                res = json.loads(out)
+                seen |= {m["text"] for c in res["chats"] for m in c["messages"]}
+                nxt = res["meta"]["next_after_msg_id"]
+                if not any(c["has_more"] for c in res["chats"]):
+                    break
+                self.assertGreater(nxt, cursor)
+                cursor = nxt
+            self.assertEqual(seen, expected, target)
+            self.assertEqual(nxt, res["meta"]["global_latest_msg_id"])
+
+    def test_20_search_ands_multiple_terms(self) -> None:
+        def texts(query: str) -> list[str]:
+            code, out, err = self._run_cli(["search", "--query", query, "--context", "0", "--format", "json"])
+            self.assertEqual(code, EXIT_SUCCESS, err)
+            return [m["matched_message"]["text"] for m in json.loads(out)["matches"]]
+
+        # 长词走 FTS，两字词走 instr，混合时都要命中
+        self.assertEqual(len(texts("报价单 下调")), 1)
+        self.assertEqual(len(texts("芯片报价单 Q4")), 1)
+        self.assertEqual(len(texts("核对 下调")), 1)
+        self.assertEqual(texts("报价单 不存在的词"), [])
+        self.assertEqual(texts('"报价单 下调"'), [])
+        self.assertEqual(texts("%"), [t for t in texts("5%")])
+
+    def test_21_mcp_output_budget_and_lossless_continuation(self) -> None:
+        text = "这批货的交期需要再确认一下，周五之前给我回复"
+        self._rebuild_messages(
+            {
+                "10001@chatroom": [(1, f"{text}{i}") for i in range(0, 225)],
+                "wxid_alice": [(1, f"{text}{i}") for i in range(225, 450)],
+            }
+        )
+        # 默认参数下也不能超过默认上限
+        out, is_err = self._mcp("wechat_fetch_messages", {"chat_ids": ["ALL_ALLOWED"], "fresh": True})
+        self.assertFalse(is_err, out)
+        self.assertLessEqual(len(out), 20000)
+        self.assertIn("OUTPUT_TRUNCATED", out)
+
+        limit = 6000
+        for fmt in ("markdown", "json"):
+            seen: list[int] = []
+            cursor = 0
+            for _ in range(400):
+                out, is_err = self._mcp(
+                    "wechat_fetch_messages",
+                    {"chat_ids": ["ALL_ALLOWED"], "after_msg_id": cursor, "context_buffer": 2,
+                     "format": fmt, "max_chars": limit},
+                )
+                self.assertFalse(is_err, out)
+                self.assertLessEqual(len(out), limit)
+                m = re.search(r"next_after_msg_id\W+(\d+)", out)
+                self.assertIsNotNone(m)
+                if fmt == "json":
+                    seen.extend(
+                        int(x["text"][len(text):])
+                        for c in json.loads(out)["chats"] for x in c["messages"] if not x["is_context_buffer"]
+                    )
+                else:
+                    for part in re.split(r"\n## ", out)[1:]:
+                        fresh_part = part.split("新增消息] ---")[-1]
+                        seen.extend(int(x) for x in re.findall(rf"{text}(\d+)", fresh_part))
+                cursor = int(m.group(1))
+                if cursor >= 450:
+                    break
+            self.assertEqual(sorted(seen), list(range(450)), fmt)
+
+        out, is_err = self._mcp(
+            "wechat_search_messages", {"query": "交期", "limit": 200, "format": "json", "max_chars": limit}
+        )
+        self.assertFalse(is_err, out)
+        self.assertLessEqual(len(out), limit)
+        self.assertTrue(json.loads(out)["meta"]["truncated"])
+
+        # 单条超长消息也不能突破上限
+        self._rebuild_messages({"10001@chatroom": [(1, "长" * 50000)]})
+        out, is_err = self._mcp(
+            "wechat_fetch_messages", {"chat_ids": ["10001@chatroom"], "since": "24h", "max_chars": limit, "fresh": True}
+        )
+        self.assertFalse(is_err, out)
+        self.assertLessEqual(len(out), limit)
+        self.assertIn("原文 50000 字", out)
+
+    def test_22_launcher_has_no_personal_path(self) -> None:
+        launcher = PROJECT_ROOT / "bin" / "wechat-localmind"
+        self.assertNotRegex(launcher.read_text(encoding="utf-8"), r"/(Users|home)/[^/\s]+/")
+
+    def test_23_mcp_never_widens_scope_when_default_config_disappears(self) -> None:
+        """MCP 运行中默认位置的配置被删除时必须报错，不能放宽成默认的全量范围。"""
+        from wx_localmind import config as config_module
+        from wx_localmind.mcp_server import run_mcp_stdio_server
+
+        default_path = self.tmp_dir / "default_home" / "config.json"
+        default_path.parent.mkdir()
+        # 先建好快照，后面每次调用只看配置怎样生效
+        code, _, err = self._run_cli(["chats", "--fresh"])
+        self.assertEqual(code, EXIT_SUCCESS, err)
+        restricted = json.dumps({**json.loads(self.config_path.read_text(encoding="utf-8")), "chat_scope": "groups"})
+
+        def requests():
+            def call(req_id: int) -> str:
+                params = {"name": "wechat_list_chats", "arguments": {}}
+                return json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": params}) + "\n"
+
+            yield call(1)  # 从未有过配置，按默认范围运行
+            default_path.write_text(restricted, encoding="utf-8")
+            yield call(2)
+            default_path.unlink()
+            yield call(3)
+            yield call(4)
+            default_path.write_text(restricted, encoding="utf-8")
+            yield call(5)
+
+        out_buf = io.StringIO()
+        env = {"WECHAT_LOCALMIND_DATA_DIR": str(self.wx_root), "WECHAT_LOCALMIND_SNAPSHOT_DIR": str(self.snapshot_dir)}
+        with patch.object(config_module, "DEFAULT_CONFIG_PATH", default_path), patch.dict(os.environ, env), patch(
+            "sys.stdin", requests()
+        ), patch("sys.stdout", out_buf):
+            self.assertEqual(run_mcp_stdio_server(None), EXIT_SUCCESS)
+
+        results = {}
+        for line in out_buf.getvalue().splitlines():
+            resp = json.loads(line)
+            results[resp["id"]] = (resp["result"]["isError"], json.loads(resp["result"]["content"][0]["text"]))
+        self.assertIn("direct", {c["chat_type"] for c in results[1][1]["chats"]})
+        for req_id in (2, 5):
+            self.assertFalse(results[req_id][0], results[req_id][1])
+            self.assertEqual({c["chat_type"] for c in results[req_id][1]["chats"]}, {"group"})
+        for req_id in (3, 4):
+            self.assertTrue(results[req_id][0], f"第 {req_id} 次调用放开了范围")
+            self.assertEqual(results[req_id][1]["error_code"], "CONFIG_NOT_FOUND")
+
+    def test_24_config_load_fails_closed(self) -> None:
+        """配置在检查后消失、或因权限读不到时，不能当成没有配置。"""
+        from wx_localmind import config as config_module
+        from wx_localmind.config import AppConfig
+        from wx_localmind.errors import UsageError
+
+        locked = self.tmp_dir / "locked"
+        locked.mkdir()
+        path = locked / "config.json"
+        path.write_text(json.dumps({"chat_scope": "groups"}), encoding="utf-8")
+
+        real_exists = Path.exists
+
+        def exists_then_vanish(target: Path, **kwargs: bool) -> bool:
+            found = real_exists(target, **kwargs)
+            if target == path:
+                target.unlink(missing_ok=True)
+            return found
+
+        with patch.object(Path, "exists", exists_then_vanish):
+            try:
+                scope = AppConfig.load(path).chat_scope
+            except UsageError:
+                scope = "groups"
+        self.assertEqual(scope, "groups")
+
+        if os.name == "nt" or os.geteuid() == 0:
+            return  # 这两种环境下 chmod 挡不住读取
+        path.write_text(json.dumps({"chat_scope": "groups"}), encoding="utf-8")
+        locked.chmod(0o000)
+        try:
+            with patch.object(config_module, "DEFAULT_CONFIG_PATH", path), self.assertRaises(UsageError):
+                AppConfig.load()
+        finally:
+            locked.chmod(0o700)
+
+    def test_25_invalid_access_settings_are_rejected(self) -> None:
+        """控制访问范围的字段写错时必须报错，不能当成默认的黑名单模式放行。"""
+        from wx_localmind.config import AppConfig
+        from wx_localmind.errors import UsageError
+
+        path = self.tmp_dir / "access.json"
+
+        def load(**raw: object) -> AppConfig:
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            return AppConfig.load(path)
+
+        for mode in ("whitelst", "", None, ["whitelist"]):
+            with self.subTest(filter_mode=mode), self.assertRaisesRegex(UsageError, "filter_mode"):
+                load(filter_mode=mode)
+        for key in ("blacklist_chats", "whitelist_chats"):
+            for value in ("10001@chatroom", {"10001@chatroom": True}, None, [1], [""]):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(UsageError, key):
+                    load(**{key: value})
+
+        # 大小写和首尾空格不影响含义，按正确写法处理
+        self.assertFalse(load(filter_mode=" Whitelist ").is_chat_allowed("10001@chatroom"))
+        self.assertTrue(load(filter_mode="whitelist", whitelist_chats=[" 10001@chatroom"]).is_chat_allowed("10001@chatroom"))
+        self.assertFalse(load(blacklist_chats=["10001@chatroom "]).is_chat_allowed("10001@chatroom"))
+        self.assertTrue(load().is_chat_allowed("10001@chatroom"))
+
+        # 命令行和 MCP 都要在读到聊天内容之前失败
+        path.write_text(json.dumps({"filter_mode": "whitelst"}), encoding="utf-8")
+        for args in (["chats"], ["mcp-serve"]):
+            code, out, err = self._run_with_config(path, args)
+            self.assertEqual(code, EXIT_USAGE_ERROR, args)
+            self.assertEqual(out, "")
+            self.assertIn("filter_mode", json.loads(err)["message"])
 
 
 if __name__ == "__main__":

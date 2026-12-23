@@ -148,11 +148,13 @@ wechat-localmind install --bin-dir ~/.local/bin --skill-dir ~/.gemini/config/ski
 
 所有工具均声明 `annotations.readOnlyHint = true`、`destructiveHint = false`：
 
-1. `wechat_list_chats`：列出可访问全量会话（`chat_type`: `"all"` | `"direct"` | `"group"` | `"official"`、`keyword`、`include_blocked`、`format`、`fresh`）。
-2. `wechat_list_groups`：向后兼容的仅群聊列表工具（`keyword`、`include_blocked`、`format`、`fresh`）。
-3. `wechat_fetch_messages`：按 `chat_ids`（具体 ID / 别名或 `["ALL_ALLOWED"]` / `["ALL_DIRECT"]` / `["ALL_GROUPS"]` / `["ALL_OFFICIAL"]`）、`chat_type`、`after_msg_id` 或 `since` 拉取清洗后消息流。
-4. `wechat_search_messages`：全量或按 `chat_type` / `chat_ids` 搜索消息及 `zstd` XML 附件标题并附带上下文。
+1. `wechat_list_chats`：列出可访问全量会话（`chat_type`: `"all"` | `"direct"` | `"group"` | `"official"`、`keyword`、`include_blocked`、`format`、`max_chars`、`fresh`）。
+2. `wechat_list_groups`：向后兼容的仅群聊列表工具（`keyword`、`include_blocked`、`format`、`max_chars`、`fresh`）。
+3. `wechat_fetch_messages`：按 `chat_ids`（具体 ID / 别名或 `["ALL_ALLOWED"]` / `["ALL_DIRECT"]` / `["ALL_GROUPS"]` / `["ALL_OFFICIAL"]`）、`chat_type`、`after_msg_id` / `before_msg_id` 或 `since` 拉取清洗后消息流，单次输出受 `max_chars`（默认 20000）限制。
+4. `wechat_search_messages`：全量或按 `chat_type` / `chat_ids` 搜索消息及 `zstd` XML 附件标题并附带上下文；空格分隔的词须同时命中，双引号内按整句匹配。
 5. `wechat_export_media`：按 `msg_ids` 安全导出并自动解密 `.dat` 图片（含 3.x XOR 与 4.x V1/V2 AES+XOR）与文档附件。
+
+**续读规则**：增量读取把 `meta.next_after_msg_id` 传给下一次的 `after_msg_id`（不要用 `global_latest_msg_id`，会漏消息）；时间窗读取把 `meta.next_before_msg_id` 传给 `before_msg_id`，直到为 `null`。看到 `OUTPUT_TRUNCATED` 预警说明结果不完整，需要续读或缩小范围。
 
 ---
 

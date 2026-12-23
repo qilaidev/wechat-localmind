@@ -16,6 +16,8 @@
 >
 > Together with its sister repository [`whatsapp-localmind`](https://github.com/qilaidev/whatsapp-localmind) (macOS WhatsApp full-account local chat extraction layer) under `qilaidev`, both projects share five unified architectural principles:
 > **100% Offline Read-Only Snapshot + Full-Account Coverage with Configurable Privacy Scope (`chat_scope` / Allow-Block Lists) + 4-Tier Real-Name Resolution + Persistent Monotonic Cursors + Dual CLI & MCP Delivery**.
+>
+> To search your AI coding history instead, see [`agent-localmind`](https://github.com/qilaidev/agent-localmind), a read-only CLI and MCP server for local Claude Code and Codex sessions.
 
 ---
 
@@ -191,11 +193,18 @@ Add `wechat-localmind` to Claude Desktop, Cursor, Google Antigravity, or Codex:
 
 | Tool | Required Args | Optional Args & Defaults | Description |
 | :--- | :--- | :--- | :--- |
-| `wechat_list_chats` | None | `chat_type` (`"all"` \| `"direct"` \| `"group"` \| `"official"`), `keyword` (`string`), `include_blocked` (`false`), `format` (`"json"` \| `"markdown"`), `fresh` (`false`) | List accessible WeChat DMs, groups, and official accounts with `chat_type`, member counts, 24h counts, and `latest_msg_id` |
-| `wechat_list_groups` | None | `keyword` (`string`), `include_blocked` (`false`), `format` (`"json"` \| `"markdown"`), `fresh` (`false`) | Backward-compatible helper listing `@chatroom` / `@im.chatroom` group chats and `latest_msg_id` |
-| `wechat_fetch_messages` | `chat_ids` (`string[]` of IDs/aliases or `["ALL_ALLOWED"]` / `["ALL_DIRECT"]` / `["ALL_GROUPS"]` / `["ALL_OFFICIAL"]`) | `chat_type` (`"all"`), `after_msg_id` (`int`), `since` (`"24h"`), `until` (`string`), `context_buffer` (`10`), `limit_per_chat` (`500`, max `3000`), `fold_noise` (`true`), `format` (`"markdown"` \| `"json"`), `fresh` (`false`) | Fetch cleaned messages across any allowed chat with 4-tier real names, `@mention` normalization, 150-char quote chains, and revoke filtering |
-| `wechat_search_messages` | `query` (`string`) | `chat_ids` (`string[]`), `chat_type` (`"all"`), `since` (`string`), `context` (`3`), `limit` (`50`), `format` (`"markdown"` \| `"json"`), `fresh` (`false`) | Search text and attachment titles (including `zstd` XML & `<recorditem>`) across allowed chats with context window |
+| `wechat_list_chats` | None | `chat_type` (`"all"` \| `"direct"` \| `"group"` \| `"official"`), `keyword` (`string`), `include_blocked` (`false`), `format` (`"json"` \| `"markdown"`), `max_chars` (`20000`), `fresh` (`false`) | List accessible WeChat DMs, groups, and official accounts with `chat_type`, member counts, 24h counts, and `latest_msg_id` |
+| `wechat_list_groups` | None | `keyword` (`string`), `include_blocked` (`false`), `format` (`"json"` \| `"markdown"`), `max_chars` (`20000`), `fresh` (`false`) | Backward-compatible helper listing `@chatroom` / `@im.chatroom` group chats and `latest_msg_id` |
+| `wechat_fetch_messages` | `chat_ids` (`string[]` of IDs/aliases or `["ALL_ALLOWED"]` / `["ALL_DIRECT"]` / `["ALL_GROUPS"]` / `["ALL_OFFICIAL"]`) | `chat_type` (`"all"`), `after_msg_id` (`int`), `before_msg_id` (`int`), `since` (`"24h"`), `until` (`string`), `context_buffer` (`10`), `limit_per_chat` (`500`, max `3000`), `fold_noise` (`true`), `format` (`"markdown"` \| `"json"`), `max_chars` (`20000`), `fresh` (`false`) | Fetch cleaned messages across any allowed chat with 4-tier real names, `@mention` normalization, 150-char quote chains, and revoke filtering |
+| `wechat_search_messages` | `query` (`string`; space-separated terms must all match, double quotes keep an exact phrase) | `chat_ids` (`string[]`), `chat_type` (`"all"`), `since` (`string`), `context` (`3`), `limit` (`50`), `format` (`"markdown"` \| `"json"`), `max_chars` (`20000`), `fresh` (`false`) | Search text and attachment titles (including `zstd` XML & `<recorditem>`) across allowed chats with context window |
 | `wechat_export_media` | `msg_ids` (`int[]`) | `fresh` (`false`) | Export attachments from allowed chats to `snapshot/media`, auto-decoding 3.x XOR & 4.x V1/V2 `.dat` images and returning absolute paths |
+
+**Output budget and continuation**: the first four query tools return at most 20,000 characters by default; adjust with `max_chars` (4,000 to 200,000). When a result is cut, `meta.truncated` is `true` and an `OUTPUT_TRUNCATED` warning explains how to continue:
+
+- Incremental reads (`after_msg_id` set): pass `meta.next_after_msg_id` as the next `after_msg_id`. It accounts for chats that were cut off. Do not use `global_latest_msg_id` instead, or undelivered messages will be skipped.
+- Time-window reads (`since`): keep the other arguments and pass `meta.next_before_msg_id` as `before_msg_id` to read older messages until the field is `null`.
+
+CLI output has no character limit. When `--limit` cuts a chat, continue with the same two fields (`--after-id` / `--before-id`). When reading several chats at once, a continuation may repeat a few messages, so deduplicate by `msg_id`.
 
 ---
 
@@ -238,7 +247,7 @@ Both macOS and Windows **WeChat 3.x** (`reserve=48`, `msg_*.db` / `MSG*.db` + `M
 <details>
 <summary><strong>3. How can I restrict AI Agents to group chats only (or block specific 1-on-1 DMs)?</strong></summary>
 
-Run `wechat-localmind config set-scope groups` (or set `WECHAT_LOCALMIND_CHAT_SCOPE=groups`) to restrict access exclusively to `@chatroom` / `@im.chatroom` groups—any direct chat or official account request will fail closed with `CHAT_SCOPE_DENIED` (exit code `3`). You can also block individual `wxid_*`, `gh_*`, or `@chatroom` IDs via `config block`, or switch to `config set-mode whitelist`.
+Run `wechat-localmind config set-scope groups` (or set `WECHAT_LOCALMIND_CHAT_SCOPE=groups`) to restrict access exclusively to `@chatroom` / `@im.chatroom` groups—any direct chat or official account request will fail closed with `CHAT_SCOPE_DENIED` (exit code `3`). You can also block individual `wxid_*`, `gh_*`, or `@chatroom` IDs via `config block`, or switch to `config set-mode whitelist`. The MCP server re-reads the config on every call, so changes apply immediately. If the file is deleted or becomes unreadable while the server is running, calls fail instead of widening to all chats; restart the server if you do want the default scope.
 
 </details>
 

@@ -11,7 +11,7 @@
 - **Runtime**: Python `>= 3.10`; zero third-party pip dependencies on macOS (`/usr/lib/libSystem.B.dylib` `CommonCrypto` + `libzstd.dylib` / Python 3.14 `compression.zstd` + stdlib `sqlite3`); optional `cryptography` or `PyCryptodome` on Linux/non-macOS for AES backends
 - **Homepage**: https://qilaidav.com/oash/ (EN: https://qilaidav.com/en/oash/)
 - **Maintainer**: `qilaidev` (`https://github.com/qilaidev` · `https://qilaidav.com` · `hello@qilaidav.com`)
-- **Related Project**: `whatsapp-localmind` (`https://github.com/qilaidev/whatsapp-localmind`)
+- **Related Projects**: `whatsapp-localmind` (`https://github.com/qilaidev/whatsapp-localmind`) · `agent-localmind` (`https://github.com/qilaidev/agent-localmind`, search over local Claude Code and Codex sessions)
 
 ## Summaries (EN & ZH)
 
@@ -47,7 +47,7 @@
 8. `wechat-localmind config <block|unblock|allow|disallow> <chat_id...>` — Add or remove WeChat `chat_id`s (`wxid_*`, `@chatroom`, `gh_*`, `filehelper`) in blacklist or whitelist.
 9. `wechat-localmind chats [--type all|direct|group|official] [--keyword STR] [--include-blocked] [--format json|md] [--fresh]` (alias: `list-chats`) — List accessible WeChat chat sessions, `chat_type`, member counts, 24h message counts, and `latest_msg_id` cursors.
 10. `wechat-localmind groups [--keyword STR] [--include-blocked] [--format json|md] [--fresh]` (alias: `list-groups`) — Backward-compatible listing of `@chatroom` / `@im.chatroom` group chats.
-11. `wechat-localmind fetch --chats <IDs|aliases|ALL_ALLOWED|ALL_DIRECT|ALL_GROUPS|ALL_OFFICIAL> [--type all|direct|group|official] [--after-id INT | --since STR] [--until STR] [--context-buffer INT] [--limit INT] [--fold | --no-fold] [-o PATH] [--format md|json] [--fresh]` — Fetch cleaned messages (default `--limit` 500, max 3000; default `--context-buffer` 10; default `--format` `md`).
+11. `wechat-localmind fetch --chats <IDs|aliases|ALL_ALLOWED|ALL_DIRECT|ALL_GROUPS|ALL_OFFICIAL> [--type all|direct|group|official] [--after-id INT | --since STR] [--before-id INT] [--until STR] [--context-buffer INT] [--limit INT] [--fold | --no-fold] [-o PATH] [--format md|json] [--fresh]` — Fetch cleaned messages (default `--limit` 500, max 3000; default `--context-buffer` 10; default `--format` `md`).
 12. `wechat-localmind search --query STR [--chats IDs] [--type all|direct|group|official] [--since STR] [--context INT] [--limit INT] [--format md|json] [--fresh]` — Search messages and `zstd` XML attachment titles with surrounding context (default `--context` 3, `--limit` 50).
 13. `wechat-localmind export-media --msg-ids <id1,id2,...> [--dest-dir PATH] [--format json|md]` — Export sandbox attachments and decode 3.x / 4.x `.dat` images into `snapshot/media/`.
 14. `wechat-localmind clean [--media-only | --all] [--format json|md]` — Remove exported media cache or destroy decrypted snapshot files.
@@ -86,7 +86,7 @@
 
 ## JSON Output Schema (`fetch --format json`)
 
-- `meta`: `extracted_at`, `snapshot_time`, `snapshot_age_sec`, `query_mode` (`incremental_cursor | time_window | cursor_reset_fallback_24h`), `request_after_msg_id`, `global_latest_msg_id`, `account_wxid`, `chat_scope`, `my_identity`, `warnings[]` (`CLIENT_SYNC_LAG`, `CURSOR_RESET_FALLBACK`, `ZSTD_BACKEND_MISSING`).
+- `meta`: `extracted_at`, `snapshot_time`, `snapshot_age_sec`, `query_mode` (`incremental_cursor | time_window | cursor_reset_fallback_24h`), `request_after_msg_id`, `global_latest_msg_id`, `next_after_msg_id` (pass as the next `after_msg_id`; never skips undelivered messages), `next_before_msg_id` (pass as `before_msg_id` to page back through a time window), MCP only when cut: `truncated`, `omitted_chat_count`, `account_wxid`, `chat_scope`, `my_identity`, `warnings[]` (`CLIENT_SYNC_LAG`, `CURSOR_RESET_FALLBACK`, `OUTPUT_TRUNCATED`, `ZSTD_BACKEND_MISSING`).
 - `chats[]`: `chat_id`, `chat_name`, `group_name` (backward-compatible alias), `chat_type` (`direct | group | official`), `chat_min_msg_id`, `chat_latest_msg_id`, `new_message_count`, `context_buffer_count`, `has_more`, `messages[]`.
 - `messages[]`: `msg_id`, `server_id`, `timestamp`, `timestamp_epoch`, `sender_wxid` (`"me"` or wxid), `sender_name`, `is_from_me`, `is_context_buffer`, `is_ack_noise`, `msg_type`, `text`, `mentions_me`, `reply_to` (`msg_id`, `sender_name`, `text_snippet`, `status`), `media` (`media_type`, `title`, `file_ext`, `file_size_bytes`, `duration_sec`, `local_available`).
 

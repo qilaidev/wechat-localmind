@@ -16,6 +16,8 @@
 >
 > 本仓库与姊妹仓 [`whatsapp-localmind`](https://github.com/qilaidev/whatsapp-localmind)（macOS WhatsApp 全量本地聊天提取能力层）同属 `qilaidev` 下的 **`*-localmind` 本地聊天提取家族**，两仓严格遵循统一的五项架构哲学：
 > **100% 离线只读快照 + 全账号覆盖与可配隐私边界 (`chat_scope` / 黑白名单) + 四级实名还原 + 持久化单调增量游标 + CLI & MCP 双协议交付**。
+>
+> 想检索自己的 AI 编程记录，可以看 [`agent-localmind`](https://github.com/qilaidev/agent-localmind)：只读搜索本机 Claude Code 和 Codex 的历史会话。
 
 ---
 
@@ -192,11 +194,18 @@ wechat-localmind fetch --chats ALL_DIRECT --since 12h --no-fold --limit 200 -o .
 
 | Tool 名称 | 必填参数 | 可选参数与默认值 | 能力说明 |
 | :--- | :--- | :--- | :--- |
-| `wechat_list_chats` | 无 | `chat_type` (`"all"` \| `"direct"` \| `"group"` \| `"official"`)、`keyword` (`string`)、`include_blocked` (`false`)、`format` (`"json"` \| `"markdown"`)、`fresh` (`false`) | 列出全账号可访问会话（私聊/群聊/公众号）、`chat_type`、参与人数、24h 消息量及最新游标 `latest_msg_id` |
-| `wechat_list_groups` | 无 | `keyword` (`string`)、`include_blocked` (`false`)、`format` (`"json"` \| `"markdown"`)、`fresh` (`false`) | 向后兼容工具：仅列出可访问微信群聊（`@chatroom` / `@im.chatroom`）及 `latest_msg_id` |
-| `wechat_fetch_messages` | `chat_ids` (`string[]`，会话 ID/别名或 `["ALL_ALLOWED"]` / `["ALL_DIRECT"]` / `["ALL_GROUPS"]` / `["ALL_OFFICIAL"]`) | `chat_type` (`"all"`)、`after_msg_id` (`int`)、`since` (`"24h"`)、`until` (`string`)、`context_buffer` (`10`)、`limit_per_chat` (`500`，上限 `3000`)、`fold_noise` (`true`)、`format` (`"markdown"` \| `"json"`)、`fresh` (`false`) | 按全局单调游标或时间窗提取任意放行会话记录，自动完成四级实名、`@提及` 与 150 字 `<refermsg>` 引用链还原并剔除撤回消息 |
-| `wechat_search_messages` | `query` (`string`) | `chat_ids` (`string[]`)、`chat_type` (`"all"`)、`since` (`string`)、`context` (`3`)、`limit` (`50`)、`format` (`"markdown"` \| `"json"`)、`fresh` (`false`) | 跨放行会话检索正文与附件标题（含 `zstd` 压缩 XML 及合并转发记录），返回匹配项及前后各 N 条语境上下文 |
+| `wechat_list_chats` | 无 | `chat_type` (`"all"` \| `"direct"` \| `"group"` \| `"official"`)、`keyword` (`string`)、`include_blocked` (`false`)、`format` (`"json"` \| `"markdown"`)、`max_chars` (`20000`)、`fresh` (`false`) | 列出全账号可访问会话（私聊/群聊/公众号）、`chat_type`、参与人数、24h 消息量及最新游标 `latest_msg_id` |
+| `wechat_list_groups` | 无 | `keyword` (`string`)、`include_blocked` (`false`)、`format` (`"json"` \| `"markdown"`)、`max_chars` (`20000`)、`fresh` (`false`) | 向后兼容工具：仅列出可访问微信群聊（`@chatroom` / `@im.chatroom`）及 `latest_msg_id` |
+| `wechat_fetch_messages` | `chat_ids` (`string[]`，会话 ID/别名或 `["ALL_ALLOWED"]` / `["ALL_DIRECT"]` / `["ALL_GROUPS"]` / `["ALL_OFFICIAL"]`) | `chat_type` (`"all"`)、`after_msg_id` (`int`)、`before_msg_id` (`int`)、`since` (`"24h"`)、`until` (`string`)、`context_buffer` (`10`)、`limit_per_chat` (`500`，上限 `3000`)、`fold_noise` (`true`)、`format` (`"markdown"` \| `"json"`)、`max_chars` (`20000`)、`fresh` (`false`) | 按全局单调游标或时间窗提取任意放行会话记录，自动完成四级实名、`@提及` 与 150 字 `<refermsg>` 引用链还原并剔除撤回消息 |
+| `wechat_search_messages` | `query` (`string`，空格分隔的词须同时命中，双引号内按整句匹配) | `chat_ids` (`string[]`)、`chat_type` (`"all"`)、`since` (`string`)、`context` (`3`)、`limit` (`50`)、`format` (`"markdown"` \| `"json"`)、`max_chars` (`20000`)、`fresh` (`false`) | 跨放行会话检索正文与附件标题（含 `zstd` 压缩 XML 及合并转发记录），返回匹配项及前后各 N 条语境上下文 |
 | `wechat_export_media` | `msg_ids` (`int[]`) | `fresh` (`false`) | 按 `msg_id` 安全导出允许会话内附件至 `snapshot/media`，自动解密 3.x XOR 与 4.x V1/V2 `.dat` 图片并返回绝对路径 |
+
+**输出上限与续读**：前 4 个查询工具默认最多返回 20000 字符，可用 `max_chars` 调整（4000 到 200000）。超出时 `meta.truncated` 为 `true`，并附带 `OUTPUT_TRUNCATED` 预警说明怎样续读：
+
+- 增量读取（传了 `after_msg_id`）：把 `meta.next_after_msg_id` 作为下一次的 `after_msg_id`。它已考虑各会话的截断情况，不要用 `global_latest_msg_id` 代替，否则会跳过还没返回的消息。
+- 时间窗读取（`since`）：其他参数不变，把 `meta.next_before_msg_id` 作为 `before_msg_id`，继续读更早的消息，直到该字段为 `null`。
+
+CLI 输出不受字符上限限制，`--limit` 截断时用同样的两个字段续读（`--after-id` / `--before-id`）。同时读取多个会话时，续读可能重复返回少量消息，请按 `msg_id` 去重。
 
 ---
 
@@ -239,7 +248,7 @@ wechat-localmind fetch --chats ALL_DIRECT --since 12h --no-fold --limit 200 -o .
 <details>
 <summary><strong>3. 如果我只想让 AI Agent 读取群聊（不碰私聊），如何收紧隐私范围？</strong></summary>
 
-只需运行 `wechat-localmind config set-scope groups`（或设置环境变量 `WECHAT_LOCALMIND_CHAT_SCOPE=groups`），系统就会在配置与查询策略层拒绝所有私聊（`wxid_*`、`filehelper`）与公众号（`gh_*`）访问并抛出 `CHAT_SCOPE_DENIED`（退出码 `3`）。此外，也可随时使用 `config block` / `config set-mode whitelist` 对单个会话精细加锁。
+只需运行 `wechat-localmind config set-scope groups`（或设置环境变量 `WECHAT_LOCALMIND_CHAT_SCOPE=groups`），系统就会在配置与查询策略层拒绝所有私聊（`wxid_*`、`filehelper`）与公众号（`gh_*`）访问并抛出 `CHAT_SCOPE_DENIED`（退出码 `3`）。此外，也可随时使用 `config block` / `config set-mode whitelist` 对单个会话精细加锁。MCP 服务每次调用都会重新读取配置，修改后立即生效。运行中配置文件被删除或读不到时，调用会报错，不会放宽成全部会话；确实要按默认范围运行，请重启服务。
 
 </details>
 
